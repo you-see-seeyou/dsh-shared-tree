@@ -17,6 +17,11 @@ import { readLedger, restoreFromLedger } from '../lib/lifecycle.js'
 let passed = 0
 let failed = 0
 
+/** 假宿主对外声明的同源地址（跨站校验用）。 */
+const TEST_ORIGIN = 'http://127.0.0.1:60070'
+/** 哨兵：让 ctxWithRoutes 造一个「宿主不提供 getOrigin」的假 webServer。 */
+const NO_ORIGIN = Symbol('no-origin')
+
 /**
  * 跑一个用例。
  * @param {string} title 用例名。
@@ -66,17 +71,20 @@ function fakeContext(options = {}) {
 
 /**
  * 造一个记录注册的假 webServer。
+ * @param {string} [origin] 可选的同源 origin；不传则模拟宿主不提供 getOrigin。
  * @returns {any} 假服务。
  */
-function fakeWebServer() {
+function fakeWebServer(origin) {
   const routes = []
-  return {
+  const server = {
     register: (route) => {
       routes.push(route)
       return () => {}
     },
     routes,
   }
+  if (origin !== undefined) server.getOrigin = () => origin
+  return server
 }
 
 /**
@@ -85,12 +93,14 @@ function fakeWebServer() {
  * @param {string} method HTTP 方法。
  * @param {string} url 请求 URL。
  * @param {any} [body] JSON 请求体。
+ * @param {Record<string, string>} [headers] 请求头（跨站校验用）。
  * @returns {Promise<{ status: number, json: any }>} 响应。
  */
-async function callRoute(handler, method, url, body) {
+async function callRoute(handler, method, url, body, headers = {}) {
   const listeners = new Map()
   const req = {
     method, url,
+    headers,
     on: (event, cb) => {
       if (!listeners.has(event)) listeners.set(event, [])
       listeners.get(event).push(cb)
@@ -405,10 +415,11 @@ await test('真实共享树只读体检（不存在的树也不崩）', async ()
  * 造一个已挂 webServer 的 ctx 并取回注册的 route。
  * @param {any} tree 假树。
  * @param {any} [manager] 假 pluginManager。
- * @returns {{ route: any, ctx: any }}
+ * @param {string|null} [origin] 传给假 webServer 的 getOrigin()；传 NO_ORIGIN 表示宿主不提供该方法。
+ * @returns {{ route: any, ctx: any, webServer: any }}
  */
-function ctxWithRoutes(tree, manager) {
-  const webServer = fakeWebServer()
+function ctxWithRoutes(tree, manager, origin = TEST_ORIGIN) {
+  const webServer = origin === NO_ORIGIN ? fakeWebServer() : fakeWebServer(origin)
   const ctx = fakeContext({ webServer, ...(manager === undefined ? {} : { pluginManager: manager }) })
   apply(ctx, { treeRoot: tree.root, buildDir: tree.buildDir })
   const route = webServer.routes.find((item) => item.path === '/dsh-shared-tree')
@@ -431,6 +442,83 @@ await test('路由注册：webServer 缺失时插件仍可用（不抛错）', a
   apply(ctx, { treeRoot: tree.root, buildDir: tree.buildDir })
   const tool = ctx.toolsMap.get('shared_tree')
   assert.match(await tool.execute({ action: 'status' }, {}), /顶层包：3 个/)
+  tree.cleanup()
+})
+
+// ── 同源校验（安全边界）：写接口能装包/改清单/清空树，不能接受跨站 POST ──
+await test('同源校验：跨站 Origin 的 POST 被 403 拦下', async () => {
+  const tree = fakeTree()
+  const { route } = ctxWithRoutes(tree, { listBundles: async () => [] })
+  const { status, json } = await callRoute(route.handler, 'POST', '/dsh-shared-tree/set',
+    { target: 'fake-bundle', enabled: true }, { origin: 'http://evil.example' })
+  assert.equal(status, 403)
+  assert.equal(json.ok, false)
+  assert.match(json.error, /拒绝跨站请求/)
+  // 关键：被拦下时不能真的改动共享树。
+  assert.equal(existsSync(join(tree.root, 'fake-bundle')), true)
+  tree.cleanup()
+})
+
+await test('同源校验：跨站 POST 打不到 install / lifecycle-destroy', async () => {
+  const tree = fakeTree()
+  const { route } = ctxWithRoutes(tree, { listBundles: async () => [] })
+  const evil = { origin: 'https://attacker.test' }
+  const install = await callRoute(route.handler, 'POST', '/dsh-shared-tree/install', { packages: ['left-pad'] }, evil)
+  assert.equal(install.status, 403)
+  const destroy = await callRoute(route.handler, 'POST', '/dsh-shared-tree/lifecycle-destroy', { confirm: 'DESTROY' }, evil)
+  assert.equal(destroy.status, 403)
+  // 树还在（没被清空）。
+  assert.equal(existsSync(join(tree.root, 'fake-bundle', 'package.json')), true)
+  tree.cleanup()
+})
+
+await test('同源校验：同源 Origin 放行', async () => {
+  const tree = fakeTree()
+  const { route } = ctxWithRoutes(tree, { listBundles: async () => [] })
+  const { status, json } = await callRoute(route.handler, 'GET', '/dsh-shared-tree/status', undefined, { origin: TEST_ORIGIN })
+  assert.equal(status, 200)
+  assert.equal(json.ok, true)
+  tree.cleanup()
+})
+
+await test('同源校验：Origin 为 null 字符串（sandboxed iframe）被拒绝', async () => {
+  const tree = fakeTree()
+  const { route } = ctxWithRoutes(tree, { listBundles: async () => [] })
+  const { status, json } = await callRoute(route.handler, 'POST', '/dsh-shared-tree/set',
+    { target: 'fake-bundle', enabled: true }, { origin: 'null' })
+  assert.equal(status, 403)
+  assert.match(json.error, /拒绝跨站请求/)
+  tree.cleanup()
+})
+
+await test('同源校验：同源但端口不同 → 拒绝', async () => {
+  const tree = fakeTree()
+  const { route } = ctxWithRoutes(tree, { listBundles: async () => [] })
+  const { status } = await callRoute(route.handler, 'POST', '/dsh-shared-tree/set',
+    { target: 'fake-bundle', enabled: true }, { origin: 'http://127.0.0.1:1' })
+  assert.equal(status, 403)
+  tree.cleanup()
+})
+
+await test('同源校验：不带 Origin 头（同源导航 / 本地 CLI）放行', async () => {
+  const tree = fakeTree()
+  const { route } = ctxWithRoutes(tree, { listBundles: async () => [] })
+  const { status } = await callRoute(route.handler, 'GET', '/dsh-shared-tree/status')
+  assert.equal(status, 200)
+  tree.cleanup()
+})
+
+await test('同源校验：宿主不提供 getOrigin 时，带 Origin 的请求一律拒绝', async () => {
+  const tree = fakeTree()
+  // 哨兵 → 假 webServer 没有 getOrigin()
+  const { route } = ctxWithRoutes(tree, { listBundles: async () => [] }, NO_ORIGIN)
+  const blocked = await callRoute(route.handler, 'POST', '/dsh-shared-tree/set',
+    { target: 'fake-bundle', enabled: true }, { origin: 'http://127.0.0.1:60070' })
+  assert.equal(blocked.status, 403)
+  assert.match(blocked.json.error, /无法确认同源/)
+  // 不带 Origin 的本地调用仍然可用。
+  const ok = await callRoute(route.handler, 'GET', '/dsh-shared-tree/status')
+  assert.equal(ok.status, 200)
   tree.cleanup()
 })
 
@@ -1078,9 +1166,20 @@ await test('依赖检查：|| 并联范围与宿主自带 peer 不得误判为�
   assert.equal(satisfiesRange('24.21.0', '>=20'), true)
   assert.equal(satisfiesRange('0.2.2-rc.5', '^0.2.2-rc.2'), true)
   assert.equal(satisfiesRange('4.1.0', '^4.1.0'), true)
-  // 多区间（空格并列，如 ">=3.18.5 <4"）：只按首个算子判定为 true——不会误拦，
-  // 这是有意的宽松（宁可放行让人肉眼核对，也不因为解析不全把升级按钮置灰）。
+  // 多区间（空格并列，如 ">=3.18.5 <4"）：必须**逐段求交**，上界不能被忽略。
+  // 旧实现只看首个算子，会把 `>=0.2.3-0 <0.3.0-0` 里的上界整段丢掉 → 0.3.0 被误判满足。
   assert.equal(satisfiesRange('3.19.0', '>=3.18.5 <4'), true)
+  assert.equal(satisfiesRange('4.0.0', '>=3.18.5 <4'), false, '上界必须生效')
+  // 预发布后缀不能被 parseInt 吞掉：`<0.3.0-0` 的上界仍是 0.3.0 之前。
+  assert.equal(satisfiesRange('0.3.0', '>=0.2.3-0 <0.3.0-0'), false)
+  assert.equal(satisfiesRange('0.2.3-alpha.3', '>=0.2.3-0 <0.3.0-0'), true)
+  // 本插件实际声明的区间（含并联）：本机 0.2.2-rc.5 与 0.2.3 全系都应满足，0.3.0 不满足。
+  const dshRange = '>=0.2.2-rc.5 <0.3.0-0 || >=0.2.3-0 <0.3.0-0'
+  assert.equal(satisfiesRange('0.2.2-rc.5', dshRange), true)
+  assert.equal(satisfiesRange('0.2.3-alpha.3', dshRange), true)
+  assert.equal(satisfiesRange('0.2.4', dshRange), true)
+  assert.equal(satisfiesRange('0.3.0', dshRange), false)
+  assert.equal(satisfiesRange('0.2.1-rc.5', dshRange), false)
   // 宿主自带 peer 判定：react / react-dom / @deepseek-ai/* 必须认作宿主提供。
   const { isHostProvidedPeer } = exporter
   assert.equal(isHostProvidedPeer('react'), true)

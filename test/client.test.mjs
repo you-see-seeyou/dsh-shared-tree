@@ -300,13 +300,44 @@ await test('精简契约：自建详情页与无关功能按钮不得复活（�
   ]) {
     assert.ok(!new RegExp(`\\b${gone}:`).test(dictSource), `已删除的文案 key 不得残留：${gone}`)
   }
-  // 按钮形态：刷新 + 检查更新 + 行内升级 + 弹窗取消/开始 + 进度卡关闭，共 6 处；
+  // 按钮形态：刷新 + 检查更新 + 行内升级 + 弹窗取消/开始 + 进度卡关闭 + 首次引导「知道了」，共 7 处；
   // 不得出现启用/停用、详情、功能展开等已删按钮。
   const buttons = [...SOURCE.matchAll(/h\('button'/g)]
-  assert.equal(buttons.length, 6, `面板应有 6 个按钮（刷新/检查更新/行内升级/取消/开始/进度卡关闭），实际 ${buttons.length} 个`)
+  assert.equal(buttons.length, 7, `面板应有 7 个按钮（刷新/检查更新/行内升级/取消/开始/进度卡关闭/引导关闭），实际 ${buttons.length} 个`)
   assert.ok(SOURCE.includes("t('refresh')"), '必须有刷新按钮')
   assert.ok(SOURCE.includes("t('checkNow')"), '必须有立即检查按钮')
   assert.ok(SOURCE.includes("t('upgrade')"), '必须有行内升级按钮')
+  assert.ok(SOURCE.includes("t('guideDismiss')"), '必须有首次引导的关闭按钮')
+})
+
+await test('首次启动引导契约：仅在树为空时出现，一次性，纯 UI 不碰 junction', () => {
+  // 判据：data 到位（不闪）且 counts.total === 0。
+  assert.ok(/const treeIsEmpty = data !== null && counts !== undefined && counts\.total === 0/.test(SOURCE), '空树判据必须等数据到位')
+  assert.ok(SOURCE.includes('showEmptyGuide'), '需要 showEmptyGuide 计算')
+  assert.ok(/guideDismissed !== true/.test(SOURCE), '用户已关闭后不得再显示')
+  // 一次性：状态存在 localStorage，键名独立。
+  assert.ok(SOURCE.includes('GUIDE_DISMISSED_KEY'), '需要本地存储键名常量')
+  assert.ok(/localStorage\?\.getItem\(GUIDE_DISMISSED_KEY\)/.test(SOURCE), '读取已看过的标记')
+  assert.ok(/localStorage\?\.setItem\(GUIDE_DISMISSED_KEY, '1'\)/.test(SOURCE), '关闭时写入已看过')
+  // 读写都要吞异常：隐私模式下 localStorage 会抛，不能因此让面板崩或关不掉。
+  assert.ok(/隐私模式|禁用存储/.test(SOURCE), '读取失败要有注释说明为何吞异常')
+  assert.ok(/写不进去就只在本次会话里关掉/.test(SOURCE), '写入失败要有注释说明降级行为')
+  // 内容要求：给出下一步命令 + 提醒重启。
+  assert.ok(SOURCE.includes('shared_tree action=install packages='), '引导必须给出可照敲的命令')
+  assert.ok(SOURCE.includes("t('guideRestart')"), '必须提醒重启 DSH')
+  assert.ok(SOURCE.includes("t('guideBody')"), '必须说明下一步做什么')
+  assert.ok(SOURCE.includes('data-empty-guide'), '引导要有 data 标记便于测试定位')
+  // 安全边界：纯 UI，不创建 junction / 不写 @deepseek-ai / 不碰安装目录。
+  const guideBlock = SOURCE.slice(
+    SOURCE.indexOf('data-empty-guide') - 200,
+    SOURCE.indexOf("t('guideRestart')") + 200,
+  )
+  assert.ok(!/postJson|getJson/.test(guideBlock), '引导块不得发任何请求')
+  assert.ok(!/junction|@deepseek-ai/.test(guideBlock.replace(/\/\/.*$/gm, '')), '引导块代码不得操作 junction')
+  assert.ok(SOURCE.includes('刻意不') || SOURCE.includes('安全边界'), '必须有注释解释为何不自动建 junction')
+  // ensureTreeDir 等既有行为不变：服务端仍只有一处建树调用。
+  const host = readFileSync(join(here, '..', 'lib', 'index.js'), 'utf8')
+  assert.equal((host.match(/ensureTreeDir\(/g) ?? []).length, 1, 'ensureTreeDir 调用点不得增减')
 })
 
 await test('升级能力契约：可升级判据、确认弹窗、进度轮询、完成后刷新（与 38555d5 删除前同源）', () => {

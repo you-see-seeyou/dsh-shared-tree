@@ -301,3 +301,53 @@ shared_tree action=verify    # 逐包复核 sha256，报告版本漂移/内容�
 - **零 `@deepseek-ai` 依赖**。插件从 profile 解析 `@deepseek-ai/*` 会遮蔽 CLI 内置 build，让整个 base 层的工具调度失效（`Cannot read properties of undefined (reading 'prepare')`）。所以 `dshHomePath`、`defineTool` 都是本地等价实现。
 - **`pluginManager` 是懒取**。服务缺失时降级为可操作提示，而不是抛错崩溃。
 - **所有 fs 操作都 fail-open**：读不到 package.json 的目录跳过，不中断扫描。
+
+## HTTP 路由的鉴权（宿主准入）
+
+`/dsh-shared-tree/*` 的每条请求在命中任何路由之前先做鉴权，判据**优先来自宿主**：
+
+| 顺序 | 判据 | 行为 |
+|---|---|---|
+| 1 | `ctx.connection.admit({ headers })` | 首选。返回 `{ peer }` → 放行；返回 `{ rejection: 401｜403 }` → 原样回该状态码 |
+| 2 | `ctx.connection.requestRejection({ headers })` | 兜底（仅当宿主有它、却没有 `admit` 时） |
+| 3 | 同源 Origin 比较 | 前两者都不可用（宿主无 `connection` 服务）时的兜底 |
+
+**为什么 `admit` 排在前面**：`requestRejection()` 是 0.2.3 开发线中被移除的过渡 API
+（`0.2.2-rc.5` 有、`0.2.3-alpha.1` 起没有），而 `admit()` 在两个版本线上的签名与语义完全一致
+（`{ peer }` 或 `{ rejection: 401 | 403 }`）。若把 `requestRejection` 设为首选，
+插件会在 0.2.3+ 上**静默丢掉宿主准入校验**。`test/admission.test.mjs` 用两条对称用例钉住这个顺序。
+
+三态语义是本模块的安全核心，改动前先看 `createAdmission()` 的注释：
+
+- **明确拒绝** → 回宿主给的状态码，不再继续任何处理；
+- **明确放行** → 不再做 Origin 比较（宿主已经统一判过 Host/Origin fence 与浏览器凭据）；
+- **判据不可用**（无 `connection` 服务、调用抛错、返回看不懂的形状）→ **仍执行 Origin 兜底**。
+
+第三条是关键：把「探测失败」当成「已放行」会让旧宿主上整条丢掉 CSRF 防护 ——
+任意网页一条不带预检的简单 POST 就能装包、改 profile 清单、清空整棵共享树。
+`test/admission.test.mjs` 用「无服务」「抛错」「返回 null」三种退化路径专门钉住这一点。
+
+宿主侧契约（`@deepseek-ai/dsh-client-connection`，`0.2.2-rc.5` 与 `0.2.3-alpha` 一致）：
+
+```ts
+interface ConnectionTrustRequest { readonly headers: Headers | Readonly<Record<string, string | readonly string[] | undefined>> }
+type ConnectionRequestRejection = 401 | 403 | undefined
+requestRejection(request: ConnectionTrustRequest): ConnectionRequestRejection  // 0.2.3-alpha 起已移除
+admit(request: ConnectionTrustRequest): { peer: PeerScope } | { rejection: 401 | 403 }
+```
+
+### engines.dsh 的取值
+
+`package.json` 声明：
+
+```json
+"dsh": ">=0.2.2-rc.5 <0.3.0-0 || >=0.2.3-0 <0.3.0-0"
+```
+
+不能简单写 `>=0.2.3`：真实 semver 的 `>=X.Y.Z` **不含预发布版**，而 npm 上 `0.2.3` 线目前只有
+`0.2.3-alpha.*`、`latest` 仍是 `0.2.2-rc.5`。写 `>=0.2.3` 会让插件在**当前所有已发布版本**上都判为不兼容
+（宿主 `dsh-app-boot` 对 `engines.dsh` 严格校验，不匹配直接拒绝导入）。上式同时包含
+`0.2.2-rc.5` 与 `0.2.3` 全系（含 alpha/rc），并排除会破坏 API 的 `0.3.0` 及以后。
+
+注意：插件自带的 `satisfiesRange()` 是简化实现，已修正为**逐段求交**并先剥离预发布后缀。
+早期版本只看首个比较符，会把 `>=0.2.3-0 <0.3.0-0` 的上界整段忽略。

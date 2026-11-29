@@ -155,6 +155,15 @@ shared_tree action=panel target=dsh-douyin,dsh-config-manager
   启用/停用、装包不在界面里做，归官方 Plugins 页与工具。
 - **版本检测不打在刷新路径上** —— 扫描由 Host 定时器后台跑（默认 6h），结果落盘
   `.dsh-shared-tree-updates.json`；界面刷新只读缓存（1–2ms）。
+- **HTTP 路由接入宿主准入校验** —— `/dsh-shared-tree/*` 的每条请求先过
+  `ctx.connection.admit()`（宿主无该 API 时退回 `requestRejection()`），由宿主统一执行 Host/Origin fence、
+  浏览器 cookie 认证与 API 凭据校验；宿主没有 `connection` 服务时才退回插件自己的同源 Origin 比较。
+  三态语义：宿主明确拒绝 → 原样回 401/403；宿主明确放行 → 不再做 Origin 比较；
+  判据不可用（无该服务 / 调用抛错）→ **仍走 Origin 兜底**，绝不把「探测失败」当放行。
+
+`engines.dsh` 声明为 `>=0.2.2-rc.5 <0.3.0-0 || >=0.2.3-0 <0.3.0-0` —— 不能写 `>=0.2.3`：
+真实 semver 的该写法不含预发布版，而当前 `latest` 仍是 `0.2.2-rc.5`、`0.2.3` 线只有 alpha，
+写死会让插件在所有已发布版本上都判为不兼容（宿主会直接拒绝导入）。原因见 `docs/DETAIL.md`。
 
 完整说明与已知限制见 [docs/DETAIL.md](docs/DETAIL.md)。
 
@@ -174,6 +183,9 @@ npm test
   **精简契约：自建详情页与无关按钮不得复活（升级能力除外）、写请求白名单 /panel+/install+/check-profiles**、
   **升级能力契约：可升级判据、确认弹窗、进度轮询、并发检查+进度、成功后自动收起（失败不收起）**）。
 - `test/lifecycle.test.mjs` —— 生命周期 13 项。
+- `test/origin-guard.test.mjs` —— 同源 Origin 兜底 9 项（旧宿主无 `connection` 时的 CSRF 防护、无副作用）。
+- `test/admission.test.mjs` —— 宿主准入 15 项（`requestRejection` 优先 / `admit` 兜底 / 401 与 403 不混 /
+  拒绝对称 / **无服务与抛错时必须退回 Origin 兜底而非放行** / 两者并存以 `requestRejection` 为准）。
 
 渲染后的视觉表现需要有浏览器才能确认；无浏览器控制时只能验证到契约层。
 但「客户端半边是否被组合进页面、服务端发出的 bundle 是否确为本插件代码」可以实测：
