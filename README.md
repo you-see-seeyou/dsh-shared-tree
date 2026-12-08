@@ -123,6 +123,18 @@ headless 等无 profile 场景跳过登记并在返回值 `note` 里说明，不
 面板只是多一层可见性：受保护 scope 拒绝、同名多实现/遮蔽拒绝、归档失败即中止。
 `profiles` 可传 `all`（缺省=全部）；全部失败才返回 400，部分成功仍 200 并逐项给出原因。
 
+**覆盖四层，其中第 4 层只报告不执行**（2026-12-08 补）：
+
+| 层 | 自动？ | 说明 |
+|---|---|---|
+| 共享树目录 + 树清单 + updates 缓存 | ✅ | 先归档到 `cache/shared-tree-backup/<pkg>@<ver>`，归档失败即中止 |
+| profile `dsh.profile.bundles` 启用项 | ✅ | 所有 profile（缺省全量）逐条摘除 |
+| profile `node_modules` 里指向树内的链接 | ✅ | 只删 realpath 落在共享树内的 junction/symlink |
+| profile `cordis.patch.yml` 的 `- id: <pkg>` 配置覆盖 | ❌ 只报告 | 给出**精确行号**。文件里有大量人工注释，机械删块易破坏结构；且该覆盖里的 `dataDir` 之类常指向用户数据（登录态/账本），卸载绝不碰那些数据 |
+
+`patchRefsOf(profileDir, pkg)` 只认非注释的 `- id: <pkg>` 行——很多 profile 会把「为什么加这条」
+「怎么回滚」写成注释并提到包名，那些不是活的配置。
+
 | 路由 | 作用 |
 |---|---|
 | `POST /uninstall` | `{ target, profiles?: 'all'\|'a,b'\|[..], confirm?: boolean }`，缺省 `confirm=false`（只读预览） |

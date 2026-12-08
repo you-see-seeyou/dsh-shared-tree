@@ -2256,6 +2256,44 @@ await test('POST /uninstall 入参校验：缺 target 400、受保护 scope 拒�
   tree.cleanup()
 })
 
+await test('卸载要认得 profile 的 cordis.patch.yml 覆盖（只报告行号，绝不改 YAML）', async () => {
+  const { tree, profileDir } = fakeProfileTree({
+    name: 'prof-patch', private: true, dependencies: {}, dsh: { profile: { bundles: [] } },
+  })
+  // 真实形态：注释里也提到包名（不算配置）、真正的条目是 `- id: <pkg>`。
+  writeFileSync(join(profileDir, 'cordis.patch.yml'), [
+    '# 为什么要这条：把 dataDir 挪出 C 盘（这里提到 fake-bundle 只是注释）',
+    '- id: fake-bundle',
+    '  config:',
+    '    dataDir: D:/data/demo',
+    '',
+  ].join('\n'))
+  const probe = join(profileDir, 'cordis.patch.yml')
+  assert.deepEqual(internal.patchRefsOf(profileDir, 'fake-bundle').lines, [2], '只认非注释的 - id 行')
+  assert.deepEqual(internal.patchRefsOf(profileDir, 'other-pkg').lines, [], '别的包不该命中')
+  // 注释行不得被当成配置（上面第 1 行就提到包名）。
+  assert.ok(readFileSync(probe, 'utf8').includes('# 为什么要这条'))
+
+  const { route } = ctxWithRoutes(tree, { listBundles: async () => [] })
+  const { status, json } = await callRoute(route.handler, 'POST', '/dsh-shared-tree/uninstall', {
+    target: 'fake-bundle', confirm: false,
+  })
+  assert.equal(status, 200)
+  // fake-bundle 在树里 → 会扫各 profile 的 patch；prof-patch 命中要如实报进 manual。
+  // fakeProfileTree 固定造 prof-panel 这个 profile 目录。
+  const row = json.value.results[0].profiles.find((item) => item.profile === 'prof-panel')
+  assert.equal(row.patch.hit, true, 'profile 行要带 patch 命中标记')
+  assert.deepEqual(row.patch.lines, [2])
+  assert.equal(row.patch.action, 'manual', '配置覆盖永不由卸载自动删')
+  const manual = json.value.results[0].manual.find((item) => item.layer === 'cordis.patch.yml')
+  assert.ok(manual !== undefined, '必须进「需人工处理」并给出层名')
+  assert.match(manual.detail, /第 2 行/, '要给出可照着改的行号')
+  assert.match(manual.detail, /用户数据/, '要提醒配置可能指向用户数据')
+  // 只读保证：预览阶段 YAML 逐字未动。
+  assert.match(readFileSync(join(profileDir, 'cordis.patch.yml'), 'utf8'), /- id: fake-bundle/)
+  tree.cleanup()
+})
+
 console.log('')
 console.log(`${passed} 通过，${failed} 失败`)
 if (failed > 0) process.exitCode = 1
