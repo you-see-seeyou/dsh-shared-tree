@@ -266,10 +266,10 @@ await test('slots 注册抛错时不连累其他入口', () => {
   assert.ok(names.includes('sidebar.panellist'), '第一处失败后第二处仍应注册')
 })
 
-await test('写请求白名单：/panel（登记面板可见）+ 升级通道 /install、/check-profiles、/updates', () => {
+await test('写请求白名单：/panel（登记）+/set（行内启停，t3）+ 升级通道 /install、/check-profiles、/updates', () => {
   const calls = [...SOURCE.matchAll(/postJson\(\s*('([^']+)'|`([^`]+)`)/g)].map((m) => m[2] ?? m[3])
   assert.ok(calls.length > 0, '客户端必须显式声明写请求路径')
-  const allowed = new Set(['/panel', '/install', '/check-profiles', '/updates'])
+  const allowed = new Set(['/panel', '/install', '/check-profiles', '/updates', '/set'])
   for (const path of calls) {
     assert.ok(allowed.has(path), `不允许的写请求：${path}`)
   }
@@ -277,10 +277,49 @@ await test('写请求白名单：/panel（登记面板可见）+ 升级通道 /i
   assert.ok(calls.includes('/install'), '升级必须走 POST /install')
   assert.ok(calls.includes('/check-profiles'), '升级完成后必须调 /check-profiles 出验证结果卡')
   assert.ok(calls.includes('/updates'), '「立即检查」必须走 POST /updates 触发一次服务端扫描')
-  // 已删除的功能按钮对应的路由一个都不得再出现（升级相关的 /install、/check-profiles、/impact、/deps 除外）。
-  for (const gone of ['/set', '/rollback', '/set-profile', '/set-entry', '/set-row', '/lifecycle-baseline-restore', '/entries', '/debug', '/detail', '/rows']) {
+  // t3：行内启停开关必须走 POST /set。
+  assert.ok(calls.includes('/set'), '行内启停必须走 POST /set')
+  // 已删除的功能按钮对应的路由一个都不得再出现（升级相关与 /set 除外）。
+  for (const gone of ['/rollback', '/set-profile', '/set-entry', '/set-row', '/lifecycle-baseline-restore', '/entries', '/debug', '/detail', '/rows']) {
     assert.ok(!SOURCE.includes(gone), `已删除的路由不得再出现：${gone}`)
   }
+})
+
+await test('安装/启用状态徽标与行内启停开关（t4 契约 H + 方案A 语义修正）', () => {
+  const enBlock = SOURCE.slice(SOURCE.indexOf('en: {'), SOURCE.indexOf('zh: {'))
+  const zhBlock = SOURCE.slice(SOURCE.indexOf('zh: {'), SOURCE.indexOf('},\n    }'))
+  // 徽标文案键：中英都有。三态 = 已登记（installedTag）/ 仅共享树（treeOnlyTag）/ 未安装（notInstalledTag）。
+  for (const key of ['installedTag', 'treeOnlyTag', 'treeOnlyHint', 'notInstalledTag']) {
+    assert.ok(new RegExp(`\\b${key}:`).test(enBlock), `en 字典缺 ${key}`)
+    assert.ok(new RegExp(`\\b${key}:`).test(zhBlock), `zh 字典缺 ${key}`)
+  }
+  // 就地更新必须使用 Host 回传的 bundleState（数据只来自 Host，不猜）。
+  assert.ok(/results\?\.\[0\]\?\.bundleState/.test(SOURCE), '启停后必须读 results[0].bundleState 就地更新')
+  // 方案A：开关门禁是 resolvable（按名解析得到），不是 installed —— 树内包未登记也能启用。
+  assert.ok(/item\.resolvable !== false/.test(SOURCE), 'canToggle 必须用 resolvable 门禁（未登记≠不能启用）')
+  // 只有真解析不到（resolvable === false）才拦下并提示先安装。
+  assert.ok(/item\.resolvable === false/.test(SOURCE), '必须存在 resolvable===false 的分支条件（解析不到才拦）')
+})
+
+await test('降级文案三键中英对齐；client-only 分支不跳转（t4 契约 I）', () => {
+  const enBlock = SOURCE.slice(SOURCE.indexOf('en: {'), SOURCE.indexOf('zh: {'))
+  const zhBlock = SOURCE.slice(SOURCE.indexOf('zh: {'), SOURCE.indexOf('},\n    }'))
+  // clientRowHint / componentRowHint 既有，clientOnlyPageHint 是本轮新增的「无独立功能页」降级键。
+  for (const key of ['clientRowHint', 'componentRowHint', 'clientOnlyPageHint']) {
+    assert.ok(new RegExp(`\\b${key}:`).test(enBlock), `en 字典缺 ${key}`)
+    assert.ok(new RegExp(`\\b${key}:`).test(zhBlock), `zh 字典缺 ${key}`)
+  }
+  // onRowClick：真 bundle 分支跳 openOfficialConfig；client-only 兜底分支只给提示，绝不跳转。
+  const start = SOURCE.indexOf('const onRowClick')
+  const end = SOURCE.indexOf('/** 行悬浮提示', start)
+  assert.ok(start > 0 && end > start, '定位不到 onRowClick 函数体')
+  const block = SOURCE.slice(start, end)
+  assert.ok(block.includes("openOfficialConfig(item.name)"), '真 bundle 分支必须尝试跳官方配置页')
+  const hintAt = block.indexOf("fill('clientOnlyPageHint'")
+  assert.ok(hintAt > 0, 'client-only 分支必须有专门文案')
+  const clientBranch = block.slice(Math.max(0, hintAt - 300), hintAt + 120)
+  assert.ok(!clientBranch.includes('openOfficialConfig'), 'client-only 分支不得调用 openOfficialConfig')
+  assert.match(clientBranch, /setNotice/, 'client-only 点击必须给出明确提示')
 })
 
 await test('精简契约：自建详情页与无关功能按钮不得复活（升级能力除外）', () => {
@@ -555,6 +594,46 @@ await test('行点击契约：独立 bundle 跳转；组件与 client-only 只�
   // 失败提示必须真的接到 openOfficialConfig 的返回值上。
   assert.ok(/openOfficialConfig\(item\.name\)\.then\(\(opened\) =>/.test(SOURCE), '必须处理跳转结果')
   assert.ok(/if \(!opened\) setNotice/.test(SOURCE), '跳转失败必须给 notice')
+})
+
+await test('mcp-dkl 跳转行键盘可达：tabIndex + onKeyDown，空格 preventDefault，与 onClick 同一激活函数', () => {
+  // 行必须可聚焦（键盘 Tab 能到达）。
+  assert.ok(/tabIndex: 0/.test(SOURCE), '跳转行必须 tabIndex: 0（可聚焦）')
+  assert.ok(/onClick: activateDklEntry/.test(SOURCE), 'onClick 必须指向 activateDklEntry')
+  assert.ok(/onKeyDown: onDklEntryKeyDown/.test(SOURCE), 'onKeyDown 必须指向键盘处理器')
+  // 键盘处理器：Enter 与空格都触发；空格分支 preventDefault 防页面滚动；调用同一个 activate 函数。
+  const handlerStart = SOURCE.indexOf('const onDklEntryKeyDown')
+  const handlerEnd = SOURCE.indexOf('return h(\'div\', { style: styles.root }', handlerStart)
+  assert.ok(handlerStart > 0 && handlerEnd > handlerStart, '定位不到键盘处理器')
+  const handler = SOURCE.slice(handlerStart, handlerEnd)
+  assert.match(handler, /event\.key === 'Enter'/, 'Enter 必须触发')
+  assert.match(handler, /event\.key === ' '/, '空格必须触发')
+  assert.match(handler, /event\.preventDefault\(\)/, '触发分支必须 preventDefault（空格防滚动）')
+  assert.match(handler, /activateDklEntry\(\)/, '键盘触发必须走与 onClick 同一个 activate 函数')
+})
+
+await test('profileLinks 只读分区：无按钮无写请求，按 name 聚合并渲染 refs 徽标', () => {
+  const start = SOURCE.indexOf('const profileLinksSection = ()')
+  const end = SOURCE.indexOf('const onRowClick', start)
+  assert.ok(start > 0 && end > start, '定位不到 profileLinksSection 函数体')
+  const block = SOURCE.slice(start, end)
+  // 只读：分区里不得有按钮，不得发任何写请求（/panel、/set 之类）。
+  assert.ok(!/h\('button'/.test(block), '只读分区不得渲染按钮')
+  assert.ok(!/postJson/.test(block), '只读分区不得发写请求')
+  const codeOnly = block.replace(/\/\/.*$/gm, '')
+  assert.ok(!codeOnly.includes('/panel') && !codeOnly.includes('/set'), '只读分区代码不得引用写请求路由')
+  // 数据源是 Host 的 profileLinks，缺省空数组。
+  assert.match(block, /data\?\.profileLinks \?\? \[\]/, '分区必须读 data.profileLinks')
+  // 按插件名聚合：同名多条引用合成一行，实体数、冲突、遮蔽随聚合更新。
+  assert.match(block, /new Map\(\)/, '必须用 Map 聚合')
+  assert.match(block, /grouped\.has\(item\.name\)/, '必须按 name 聚合')
+  assert.match(block, /entry\.targets\.add\(item\.target\)/, '聚合必须收集实体目标')
+  assert.match(block, /entry\.refs\.push\(\{ profile: item\.profile, enabled: item\.enabled === true \}\)/, '聚合必须保留每条引用的 profile 与启用态')
+  // 渲染：实体数徽标 + 每条引用一个 profile 徽标（启用的用高亮徽标）。
+  assert.match(block, /fill\('profileLinksRefCount'/, '分区标题要显示引用总数徽标')
+  assert.match(block, /fill\('profileLinksEntities'/, '每行要有实体数徽标')
+  assert.match(block, /item\.refs\.map\(\(ref\) =>/, '每条引用要渲染成徽标')
+  assert.match(block, /ref\.enabled \? styles\.badgeOn : styles\.badge/, '启用的引用要用高亮徽标')
 })
 
 console.log('')

@@ -8,10 +8,10 @@
  * 运行：node test/shared-tree.test.mjs
  */
 import assert from 'node:assert/strict'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, dirname } from 'node:path'
-import { apply, exporter, inject, name } from '../lib/index.js'
+import { apply, exporter, inject, internal, name } from '../lib/index.js'
 import { readLedger, restoreFromLedger } from '../lib/lifecycle.js'
 
 let passed = 0
@@ -180,7 +180,7 @@ await test('插件注册 shared_tree 工具且参数完整', () => {
   assert.ok(tool !== undefined, '未注册 shared_tree')
   assert.equal(tool.parameters.type, 'object')
   assert.deepEqual(tool.parameters.required, ['action'])
-  assert.deepEqual(tool.parameters.properties.action.enum, ['status', 'search', 'enable', 'disable', 'install', 'verify', 'lifecycle', 'panel'])
+  assert.deepEqual(tool.parameters.properties.action.enum, ['status', 'search', 'profiles', 'enable', 'disable', 'install', 'verify', 'lifecycle', 'panel', 'expose', 'uninstall'])
   assert.equal(typeof tool.execute, 'function')
   assert.equal(typeof tool.output.render, 'function')
 })
@@ -2006,6 +2006,165 @@ await test('默认登记记入生命周期台账：停用插件时随还原回�
   const after = JSON.parse(readFileSync(join(profileDir, 'package.json'), 'utf8'))
   assert.equal(after.dependencies, undefined, '停用插件后默认登记必须被回滚')
   tree.cleanup()
+})
+
+// ── t4：跳转判定 / 可见性解耦 / 安装与启停状态数据面 ─────────────────────────
+
+/**
+ * 在假树里造一对「归属包 + 组件」：两者都是 bundle，但组件的 entry id 与归属包撞车。
+ * @param {string} root 共享树根。
+ */
+function makeOwnerAndComponent(root) {
+  mkdirSync(join(root, 'owner-bundle'), { recursive: true })
+  writeFileSync(join(root, 'owner-bundle', 'package.json'), JSON.stringify({
+    name: 'owner-bundle', version: '1.0.0', dsh: { bundle: { patch: './cordis.patch.yml' } },
+  }, null, 2))
+  writeFileSync(join(root, 'owner-bundle', 'cordis.patch.yml'), '- insert:\n    - id: t4-shared-row\n      name: owner-bundle\n')
+  mkdirSync(join(root, 'owner-component'), { recursive: true })
+  writeFileSync(join(root, 'owner-component', 'package.json'), JSON.stringify({
+    name: 'owner-component', version: '2.0.0', dsh: { bundle: { patch: './cordis.patch.yml' } },
+  }, null, 2))
+  writeFileSync(join(root, 'owner-component', 'cordis.patch.yml'), '- insert:\n    - id: t4-shared-row\n      name: owner-component\n')
+}
+
+await test('resolveBundlePage 五类判定：bundle / client-only / component / library / missing（t4 契约 A）', () => {
+  const tree = fakeTree()
+  makeOwnerAndComponent(tree.root)
+  const root = tree.root
+  const bundle = internal.resolveBundlePage(root, 'fake-bundle')
+  assert.equal(bundle.ok, true, '树内真 bundle 必须可导航')
+  assert.equal(bundle.kind, 'bundle')
+  assert.equal(bundle.from, 'tree')
+  const clientOnly = internal.resolveBundlePage(root, 'fake-client')
+  assert.equal(clientOnly.ok, false)
+  assert.equal(clientOnly.kind, 'client-only')
+  const component = internal.resolveBundlePage(root, 'owner-component')
+  assert.equal(component.ok, false, 'entry id 与树内另一 bundle 冲突 → component')
+  assert.equal(component.kind, 'component')
+  assert.equal(component.owner, 'owner-bundle')
+  assert.equal(component.entryId, 't4-shared-row')
+  const library = internal.resolveBundlePage(root, 'fake-lib')
+  assert.equal(library.ok, false, '无 dsh 清单 → library')
+  assert.equal(library.kind, 'library')
+  const missing = internal.resolveBundlePage(root, 'ghost-pkg')
+  assert.equal(missing.ok, false, '不存在的名字 → missing')
+  assert.equal(missing.kind, 'missing')
+  assert.match(missing.reason, /\S/)
+  tree.cleanup()
+})
+
+await test('ensureTreeVisible：只登记真 bundle、跳过项带「无独立功能页」原因、幂等（t4 契约 B）', () => {
+  const tree = fakeTree()
+  makeOwnerAndComponent(tree.root)
+  const profileDir = join(dirname(tree.root), 'prof-expose')
+  mkdirSync(profileDir, { recursive: true })
+  writeFileSync(join(profileDir, 'package.json'), JSON.stringify({ name: 'prof-expose', private: true }, null, 2))
+  const want = ['fake-bundle', 'fake-client', 'owner-component']
+  const first = internal.ensureTreeVisible(tree.root, 'prof-expose', { only: want })
+  assert.equal(first.ok, true)
+  assert.deepEqual(first.changed, ['fake-bundle'], '只登记真 bundle')
+  const skipByName = new Map(first.skipped.map((item) => [item.name, item.reason]))
+  assert.match(skipByName.get('fake-client'), /client-only/)
+  assert.match(skipByName.get('fake-client'), /无独立功能页/)
+  assert.match(skipByName.get('owner-component'), /组件/)
+  assert.match(skipByName.get('owner-component'), /无独立功能页/)
+  const manifest = JSON.parse(readFileSync(join(profileDir, 'package.json'), 'utf8'))
+  assert.match(manifest.dependencies['fake-bundle'], /^link:/, '登记写的是 link: 依赖')
+  assert.equal(manifest.dsh, undefined, '绝不写 dsh.profile.bundles（可见性与启用解耦）')
+  const again = internal.ensureTreeVisible(tree.root, 'prof-expose', { only: want })
+  assert.deepEqual(again.changed, [], '第二次不得再改文件')
+  assert.deepEqual(again.kept, ['fake-bundle'], '幂等命中进 kept')
+  tree.cleanup()
+})
+
+await test('buildStatusData：installed/enabled/resolvable/listedByDefault/navigable 字段（t4 契约 C + 方案A 语义修正）', () => {
+  const tree = fakeTree()
+  const profileDir = join(dirname(tree.root), 'prof-state')
+  mkdirSync(profileDir, { recursive: true })
+  // 2026-12-07（方案A）：installed 的口径 = dependencies 里有名字（任意 spec 形态）。
+  // 刻意用 registry 版本号而不是 link:，钉住「registry 依赖装的树内插件不再被误判未安装」。
+  writeFileSync(join(profileDir, 'package.json'), JSON.stringify({
+    name: 'prof-state', private: true,
+    dependencies: { 'fake-bundle': '1.2.3' },
+    dsh: { profile: { bundles: ['fake-client'] } },
+  }, null, 2))
+  const data = internal.buildStatusData(tree.root, [{ name: 'fake-client', enabled: true }], 'prof-state')
+  const a = data.packages.find((item) => item.name === 'fake-bundle')
+  const b = data.packages.find((item) => item.name === 'fake-client')
+  assert.equal(a.installed, true, 'A 在 dependencies 里（registry spec 也算）→ installed=true')
+  assert.equal(a.enabled, false, 'A 不在 bundles 里 → enabled=false')
+  assert.equal(b.installed, false, 'B 不在 dependencies 里 → installed=false')
+  assert.equal(b.enabled, true, 'B 在 bundles 里 → enabled=true')
+  // resolvable = 启停门禁：树内包沿祖先链恒 true（含 B——它未登记但能用）。
+  assert.equal(a.resolvable, true, 'A 在树内 → resolvable=true')
+  assert.equal(b.resolvable, true, 'B 在树内、未登记 → 仍 resolvable=true（登记≠可用）')
+  assert.equal(a.listedByDefault, null, '未声明 listedByDefault 必须是 null，不估算')
+  assert.equal(b.listedByDefault, null)
+  // available 三段判据：①不在 HIDDEN_BUNDLES ②listedByDefault!==false ③installed。
+  assert.equal(a.listed, true, 'A 三段全成立 → listed=true')
+  assert.equal(a.navigable, true, 'navigable 是 listed 的别名')
+  assert.equal(b.listed, false, 'B 未安装 → listed=false（不可跳转，但可启用）')
+  assert.equal(b.navigable, false)
+  tree.cleanup()
+})
+
+await test('GET /bundle-state：行字段齐、未知 profile 404、只读不写文件（t4 契约 D）', async () => {
+  const tree = fakeTree()
+  const profileDir = fakeProfile(tree, 'prof-bs', ['fake-bundle'])
+  const { route } = ctxWithRoutes(tree, { listBundles: async () => [] })
+  // 等启动补扫跑完（有 listBundles=[] 时不写文件，留缓冲只为排除时序假阳性）。
+  await new Promise((resolve) => setTimeout(resolve, 60))
+  const sentinel = join(profileDir, 'package.json')
+  const beforeMtime = statSync(sentinel).mtimeMs
+  const beforeText = readFileSync(sentinel, 'utf8')
+  const { status, json } = await callRoute(route.handler, 'GET', '/dsh-shared-tree/bundle-state?profile=prof-bs')
+  assert.equal(status, 200)
+  assert.equal(json.ok, true)
+  const rows = json.value.rows
+  assert.ok(rows.length >= 2, '应覆盖树内全部插件语义的包')
+  for (const row of rows) {
+    assert.equal(typeof row.name, 'string')
+    for (const field of ['enabled', 'installed', 'resolvable', 'listed', 'navigable']) {
+      assert.equal(typeof row[field], 'boolean', `${row.name}.${field} 必须是布尔`)
+    }
+    assert.equal(typeof row.kind, 'string')
+  }
+  const b = rows.find((item) => item.name === 'fake-bundle')
+  assert.equal(b.enabled, true, 'bundles 里有它 → enabled=true')
+  assert.equal(b.installed, false, 'dependencies 里没有 → installed=false')
+  assert.equal(b.resolvable, true, '树内包未登记 → 仍 resolvable=true（方案A：登记≠可用）')
+  assert.equal(b.navigable, false)
+  const missing = await callRoute(route.handler, 'GET', '/dsh-shared-tree/bundle-state?profile=no-such')
+  assert.equal(missing.status, 404)
+  await new Promise((resolve) => setTimeout(resolve, 60))
+  assert.equal(statSync(sentinel).mtimeMs, beforeMtime, 'bundle-state 查询不得写文件')
+  assert.equal(readFileSync(sentinel, 'utf8'), beforeText)
+  tree.cleanup()
+})
+
+await test('POST /set 回传 results[0].bundleState 且字段齐（t4 契约 E）', async () => {
+  const { tree, profileDir } = fakeProfileTree({ name: 'prof-panel', private: true, dsh: { profile: { bundles: [] } } })
+  const { route } = ctxWithRoutes(tree, managerForProfile(profileDir))
+  const { status, json } = await callRoute(route.handler, 'POST', '/dsh-shared-tree/set', { target: 'fake-bundle', enabled: true })
+  assert.equal(status, 200)
+  const result = json.value.results[0]
+  assert.equal(result.ok, true)
+  assert.ok(result.bundleState !== null && typeof result.bundleState === 'object', 'bundleState 必须存在')
+  for (const field of ['enabled', 'installed', 'resolvable', 'navigable']) {
+    assert.equal(typeof result.bundleState[field], 'boolean', `bundleState.${field} 必须是布尔`)
+  }
+  tree.cleanup()
+})
+
+await test('install 后自动登记：登记路径与 activated 载体存在（结构性弱断言，t4 契约 F）', () => {
+  // performInstall 依赖真实 pnpm，无法在此隔离执行；按契约降级为弱断言：
+  assert.equal(typeof internal.autoPinOne, 'function', '自动登记路径必须经 internal 导出')
+  assert.equal(typeof internal.ensureTreeVisible, 'function', '整树登记路径必须经 internal 导出')
+  const host = readFileSync(new URL('../lib/index.js', import.meta.url), 'utf8')
+  assert.ok(/const activated = \[\]/.test(host), 'performInstall 必须收集 activated')
+  assert.ok(/activated,/.test(host), 'install 返回对象必须带 activated 字段')
+  assert.match(host, /autoPinOne\(root, options\.currentProfile, item\.name, \{ persistent: true \}\)/,
+    'install 成功后的自动登记必须是 persistent（不随停用回滚）')
 })
 
 console.log('')

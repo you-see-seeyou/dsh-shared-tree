@@ -4,6 +4,9 @@ _push/
 _ref-pm/
 tmp-*.log
 
+# AgentTeams 协作状态（任务/邮箱/尝试记录，本地产物，不入库）
+.agent-teams/
+
 # 开发期覆盖前快照（本地产物，不入库）
 .bak-*/
 *.bak-*
@@ -18,3 +21,6 @@ tmp-*.log
 .dsh-shared-tree-baseline-report.json
 _msg.txt
 _*.mjs
+# 调试期从 app.asar 抽出的宿主源码副本与探针输出（本机逆向产物，绝不入库）
+_*.js
+_*.out

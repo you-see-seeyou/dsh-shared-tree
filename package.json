@@ -23,7 +23,7 @@
     "LICENSE"
   ],
   "scripts": {
-    "test": "node test/shared-tree.test.mjs && node test/client.test.mjs && node test/lifecycle.test.mjs && node test/origin-guard.test.mjs && node test/admission.test.mjs"
+    "test": "node test/shared-tree.test.mjs && node test/profile-links.test.mjs && node test/client.test.mjs && node test/lifecycle.test.mjs && node test/origin-guard.test.mjs && node test/admission.test.mjs && node test/uninstall.test.mjs"
   },
   "keywords": [
     "dsh",
