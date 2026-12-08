@@ -266,10 +266,10 @@ await test('slots 注册抛错时不连累其他入口', () => {
   assert.ok(names.includes('sidebar.panellist'), '第一处失败后第二处仍应注册')
 })
 
-await test('写请求白名单：/panel（登记）+/set（行内启停，t3）+ 升级通道 /install、/check-profiles、/updates', () => {
+await test('写请求白名单：/panel（登记）+/set（行内启停，t3）+/uninstall（卸载）+ 升级通道 /install、/check-profiles、/updates', () => {
   const calls = [...SOURCE.matchAll(/postJson\(\s*('([^']+)'|`([^`]+)`)/g)].map((m) => m[2] ?? m[3])
   assert.ok(calls.length > 0, '客户端必须显式声明写请求路径')
-  const allowed = new Set(['/panel', '/install', '/check-profiles', '/updates', '/set'])
+  const allowed = new Set(['/panel', '/install', '/check-profiles', '/updates', '/set', '/uninstall'])
   for (const path of calls) {
     assert.ok(allowed.has(path), `不允许的写请求：${path}`)
   }
@@ -279,6 +279,8 @@ await test('写请求白名单：/panel（登记）+/set（行内启停，t3）+
   assert.ok(calls.includes('/updates'), '「立即检查」必须走 POST /updates 触发一次服务端扫描')
   // t3：行内启停开关必须走 POST /set。
   assert.ok(calls.includes('/set'), '行内启停必须走 POST /set')
+  // 卸载走 POST /uninstall：面板入口两段式都打这一条路由。
+  assert.ok(calls.includes('/uninstall'), '卸载必须走 POST /uninstall')
   // 已删除的功能按钮对应的路由一个都不得再出现（升级相关与 /set 除外）。
   for (const gone of ['/rollback', '/set-profile', '/set-entry', '/set-row', '/lifecycle-baseline-restore', '/entries', '/debug', '/detail', '/rows']) {
     assert.ok(!SOURCE.includes(gone), `已删除的路由不得再出现：${gone}`)
@@ -339,10 +341,11 @@ await test('精简契约：自建详情页与无关功能按钮不得复活（�
   ]) {
     assert.ok(!new RegExp(`\\b${gone}:`).test(dictSource), `已删除的文案 key 不得残留：${gone}`)
   }
-  // 按钮形态：刷新 + 检查更新 + 行内升级 + 弹窗取消/开始 + 进度卡关闭 + 首次引导「知道了」，共 7 处；
+  // 按钮形态：刷新 + 检查更新 + 行内升级 + 弹窗取消/开始 + 进度卡关闭 + 首次引导「知道了」
+  // + 行内卸载 + 卸载弹窗取消/确认，共 10 处；
   // 不得出现启用/停用、详情、功能展开等已删按钮。
   const buttons = [...SOURCE.matchAll(/h\('button'/g)]
-  assert.equal(buttons.length, 7, `面板应有 7 个按钮（刷新/检查更新/行内升级/取消/开始/进度卡关闭/引导关闭），实际 ${buttons.length} 个`)
+  assert.equal(buttons.length, 10, `面板应有 10 个按钮（刷新/检查更新/行内升级/取消/开始/进度卡关闭/引导关闭/行内卸载/卸载取消/卸载确认），实际 ${buttons.length} 个`)
   assert.ok(SOURCE.includes("t('refresh')"), '必须有刷新按钮')
   assert.ok(SOURCE.includes("t('checkNow')"), '必须有立即检查按钮')
   assert.ok(SOURCE.includes("t('upgrade')"), '必须有行内升级按钮')
@@ -634,6 +637,40 @@ await test('profileLinks 只读分区：无按钮无写请求，按 name 聚合�
   assert.match(block, /fill\('profileLinksEntities'/, '每行要有实体数徽标')
   assert.match(block, /item\.refs\.map\(\(ref\) =>/, '每条引用要渲染成徽标')
   assert.match(block, /ref\.enabled \? styles\.badgeOn : styles\.badge/, '启用的引用要用高亮徽标')
+})
+
+await test('卸载入口：行内按钮 → dry-run 预览 → 确认才落盘（两段式，绝不一点就删）', () => {
+  // 行内按钮指向 openUninstall（取预览），不是直接删。
+  assert.ok(/void openUninstall\(item\.name\)/.test(SOURCE), '行内卸载按钮必须先取预览')
+  // 第一段：confirm: false —— 服务端一个文件都不动。第二段：confirm: true 才落盘。
+  const previewCall = SOURCE.slice(SOURCE.indexOf('const openUninstall'), SOURCE.indexOf('const runUninstall'))
+  assert.ok(previewCall.length > 0, '定位不到 openUninstall')
+  assert.match(previewCall, /postJson\('\/uninstall', \{ target: name, profiles: 'all', confirm: false \}\)/, '预览必须 confirm:false')
+  const confirmCall = SOURCE.slice(SOURCE.indexOf('const runUninstall'), SOURCE.indexOf('// ── t3：就地启停开关'))
+  assert.ok(confirmCall.length > 0, '定位不到 runUninstall')
+  assert.match(confirmCall, /postJson\('\/uninstall', \{ target: name, profiles: 'all', confirm: true \}\)/, '确认必须 confirm:true')
+  // 预览→确认的串联：确认按钮回调才触发落盘，取消只关弹窗。
+  const renderBlock = SOURCE.slice(SOURCE.indexOf('purge !== null'), SOURCE.indexOf("t('hint')", SOURCE.indexOf('purge !== null')))
+  assert.match(renderBlock, /h\(RemoveModal/, '必须渲染卸载弹窗')
+  assert.match(renderBlock, /onConfirm: \(\) => void runUninstall\(purge\.name\)/, '确认按钮才触发落盘')
+  assert.match(renderBlock, /onCancel: \(\) => setPurge\(null\)/, '取消只关弹窗、不动文件')
+  assert.match(renderBlock, /state: purge/, '弹窗状态只来自 purge（单一数据源）')
+  // 弹窗内容：预览态必须说明"还没改动任何文件"，并摊开树层/profile 层/需人工处理/提醒。
+  const modal = SOURCE.slice(SOURCE.indexOf('function RemoveModal'), SOURCE.indexOf('function JobCard'))
+  assert.ok(modal.length > 0, '定位不到 RemoveModal')
+  for (const key of ['uninstallPreviewNote', 'uninstallTreeLayer', 'uninstallProfilesLayer', 'uninstallManualLayer', 'uninstallWarningsLayer']) {
+    assert.ok(modal.includes(`t('${key}')`), `弹窗缺 ${key}`)
+  }
+  // 结果态：归档路径 + 重启提醒 + 回滚说明，不许只说"卸载了"。
+  assert.match(modal, /uninstallArchived/, '结果必须显示归档路径')
+  assert.match(modal, /uninstallRestart/, '结果必须提醒重启 profile')
+  assert.match(modal, /uninstallRollback/, '结果必须说明回滚通道')
+  // 只读保证：弹窗组件自身不发请求（预览/确认都由父级回调驱动）。
+  assert.ok(!/postJson|getJson/.test(modal), 'RemoveModal 不得自己发请求')
+  // 字典键存在（en/zh 对齐由既有用例保证）。
+  for (const key of ['uninstall', 'uninstallHint', 'uninstallTitle', 'uninstallConfirm', 'uninstallClose']) {
+    assert.ok(new RegExp(`\\b${key}:`).test(SOURCE), `字典缺 ${key}`)
+  }
 })
 
 console.log('')

@@ -2167,6 +2167,95 @@ await test('install 后自动登记：登记路径与 activated 载体存在（�
     'install 成功后的自动登记必须是 persistent（不随停用回滚）')
 })
 
+// ── 卸载路由（面板可视化入口）：两段式 + 只读预览 + 入参校验 ────────────────
+
+await test('POST /uninstall 两段式：dry-run 只出预览，一个文件都不动（面板第一击）', async () => {
+  const { tree, profileDir } = fakeProfileTree({
+    name: 'prof-un', private: true, dependencies: {}, dsh: { profile: { bundles: ['fake-bundle'] } },
+  })
+  const root = tree.root
+  const { route } = ctxWithRoutes(tree, managerForProfile(profileDir))
+  const before = readFileSync(join(profileDir, 'package.json'), 'utf8')
+  const { status, json } = await callRoute(route.handler, 'POST', '/dsh-shared-tree/uninstall', {
+    target: 'fake-bundle', confirm: false,
+  })
+  assert.equal(status, 200)
+  assert.equal(json.value.confirm, false, '第一击必须是预览')
+  const row = json.value.results[0]
+  assert.equal(row.ok, true)
+  assert.equal(row.dryRun, true, 'dryRun 必须是 true')
+  assert.equal(row.tree.inTree, true)
+  assert.equal(row.tree.dirAction, 'planned-remove', '预览要说明"将被删除"')
+  assert.equal(row.tree.manifestAction, 'planned-remove')
+  assert.equal(row.tree.archivedPath, null, '预览阶段绝不归档')
+  // 预览绝不写文件：树目录还在、profile 清单逐字未变。
+  assert.ok(existsSync(join(root, 'fake-bundle')), '预览不得删树目录')
+  assert.equal(readFileSync(join(profileDir, 'package.json'), 'utf8'), before, '预览不得改 profile 清单')
+  // profiles 是逗号串时也要认；不存在的 profile 明确 400。
+  const badProfile = await callRoute(route.handler, 'POST', '/dsh-shared-tree/uninstall', {
+    target: 'fake-bundle', profiles: 'nope', confirm: false,
+  })
+  assert.equal(badProfile.status, 400)
+  assert.match(badProfile.json.error, /profile 不存在/, '未知 profile 必须给出原因')
+  tree.cleanup()
+})
+
+await test('POST /uninstall confirm=true 才落盘：先归档、再删树目录、摘 profile 启用项', async () => {
+  const { tree, profileDir } = fakeProfileTree({
+    name: 'prof-un2', private: true, dependencies: {}, dsh: { profile: { bundles: ['fake-bundle'] } },
+  })
+  const root = tree.root
+  // 归档落在 dshHomePath(cache/shared-tree-backup)：把 DSH_HOME 指到临时目录，别污染真实主目录。
+  const home = mkdtempSync(join(tmpdir(), 'shared-tree-home-'))
+  const previousHome = process.env.DSH_HOME
+  process.env.DSH_HOME = home
+  try {
+    const { route } = ctxWithRoutes(tree, managerForProfile(profileDir))
+    const { status, json } = await callRoute(route.handler, 'POST', '/dsh-shared-tree/uninstall', {
+      target: 'fake-bundle', confirm: true,
+    })
+    assert.equal(status, 200)
+    const row = json.value.results[0]
+    assert.equal(row.dryRun, false)
+    assert.equal(row.tree.dirAction, 'removed', '确认后树目录必须删掉')
+    assert.equal(row.tree.manifestAction, 'removed', '清单条目必须同步摘除')
+    assert.ok(typeof row.tree.archivedPath === 'string' && row.tree.archivedPath.length > 0, '必须先归档再删（回滚通道）')
+    assert.ok(!existsSync(join(root, 'fake-bundle')), '树目录必须已删除')
+    const manifest = JSON.parse(readFileSync(join(profileDir, 'package.json'), 'utf8'))
+    assert.deepEqual(manifest.dsh.profile.bundles ?? [], [], '启用项必须摘除')
+  } finally {
+    if (previousHome === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = previousHome
+    rmSync(home, { recursive: true, force: true })
+    tree.cleanup()
+  }
+})
+
+await test('POST /uninstall 入参校验：缺 target 400、受保护 scope 拒绝、没有可删的东西 400', async () => {
+  const tree = fakeTree()
+  const { route } = ctxWithRoutes(tree, { listBundles: async () => [] })
+  const missing = await callRoute(route.handler, 'POST', '/dsh-shared-tree/uninstall', { confirm: false })
+  assert.equal(missing.status, 400)
+  assert.match(missing.json.error, /target is required/)
+  const protectedOne = await callRoute(route.handler, 'POST', '/dsh-shared-tree/uninstall', {
+    target: '@deepseek-ai/schemastery', confirm: true,
+  })
+  assert.equal(protectedOne.status, 400, '受保护 scope 必须整批失败')
+  assert.match(protectedOne.json.error, /受保护/, '必须说明为什么拒绝')
+  assert.ok(existsSync(join(tree.root, '@deepseek-ai', 'schemastery')), '受保护目录绝不能被删')
+  const ghost = await callRoute(route.handler, 'POST', '/dsh-shared-tree/uninstall', { target: 'ghost-pkg', confirm: true })
+  assert.equal(ghost.status, 400, '树里没有、也没人 link 它时必须报错而不是假装成功')
+  // 部分成功仍返回 200，逐项给出结果（面板要能一条一条显示）。
+  const mixed = await callRoute(route.handler, 'POST', '/dsh-shared-tree/uninstall', {
+    target: ['ghost-pkg', 'fake-lib'], confirm: false,
+  })
+  assert.equal(mixed.status, 200)
+  assert.equal(mixed.json.value.results.length, 2)
+  assert.equal(mixed.json.value.results[0].ok, false)
+  assert.equal(mixed.json.value.results[1].ok, true)
+  tree.cleanup()
+})
+
 console.log('')
 console.log(`${passed} 通过，${failed} 失败`)
 if (failed > 0) process.exitCode = 1

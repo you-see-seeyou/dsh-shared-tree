@@ -31,7 +31,7 @@
 
 ### 点行行为（2026-12-07 起：树 = 插件统一入口）
 
-面板是共享树的**目录 + 跳转入口 + 启停入口 + 升级入口**，不自建详情页。
+面板是共享树的**目录 + 跳转入口 + 启停入口 + 升级入口 + 卸载入口**，不自建详情页。
 
 **跳转为什么会静默失效（根因，已实测）**：宿主 `pluginNavigation.openBundle(name)` 只做
 `setView({kind:'package', name})`，详情页能否渲染取决于**页内 `available` 判据**：
@@ -105,6 +105,27 @@ openPkg = available.find(p => p.name === view.name)   // 找不到 → 静默退
 headless 等无 profile 场景跳过登记并在返回值 `note` 里说明，不抛错。
 
 启用/停用、功能行开关、描述文档一律在**官方 Plugins 页**（或 `shared_tree` 工具）里做。
+
+### 卸载（2026-12-08 新增：面板可视化，两段式）
+
+树里**每一行**都有「卸载」按钮（含 client-only 与组件行——它们在面板里没有功能页，
+卸载反而是唯一的清理通道）。点击分两段，绝不一点就删：
+
+1. **第一击 = dry-run 预览**（`POST /uninstall`，`confirm: false`，服务端**一个文件都不动**）。
+   弹窗摊开四层影响面：树层（将被删除 / 版本 / 归档路径）、profile 层（启用项、`dependencies`
+   形态与将执行的动作、`node_modules` 链接形态）、**需人工处理**（真实目录副本、registry 依赖、
+   用户手写的 `link:` —— 这些永远不自动做）、提醒（反向依赖、范围外 profile 残留）。
+2. **第二击 = 确认**（同一路由 `confirm: true`）才真正落盘：先归档到
+   `cache/shared-tree-backup/<pkg>@<ver>`，再删树目录、摘树清单与 updates 缓存，
+   然后把弹窗原地变成结果摘要（归档路径 + 重启提醒 + 回滚通道）。列表随即刷新。
+
+护栏与工具 `shared_tree action=uninstall` **完全同一实现**（`uninstallPackage`），
+面板只是多一层可见性：受保护 scope 拒绝、同名多实现/遮蔽拒绝、归档失败即中止。
+`profiles` 可传 `all`（缺省=全部）；全部失败才返回 400，部分成功仍 200 并逐项给出原因。
+
+| 路由 | 作用 |
+|---|---|
+| `POST /uninstall` | `{ target, profiles?: 'all'\|'a,b'\|[..], confirm?: boolean }`，缺省 `confirm=false`（只读预览） |
 
 ### 升级能力（2026-11-27 恢复，长期保留）
 
