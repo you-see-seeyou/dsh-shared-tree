@@ -1,6 +1,6 @@
 {
   "name": "dsh-shared-tree",
-  "version": "0.2.0",
+  "version": "0.2.2",
   "private": true,
   "description": "Manage the cross-profile shared plugin tree at <DSH_HOME>/profiles/node_modules: install packages into it, search what it holds, and switch each shared bundle on or off for the current profile.",
   "type": "module",
@@ -36,7 +36,7 @@
   "license": "MIT",
   "engines": {
     "node": ">=20",
-    "dsh": ">=0.2.2-rc.5 <0.3.0-0 || >=0.2.3-0 <0.3.0-0"
+    "dsh": ">=0.2.0-rc.2 <0.4.0-0"
   },
   "dsh": {
     "bundle": {
