@@ -572,19 +572,30 @@ await test('生命周期状态条契约：只读展示，状态必须在 SharedT
   assert.ok(!/lifecycle-baseline-restore/.test(SOURCE), '基线还原路由不得再出现')
 })
 
-await test('面板可见性契约：跳转前先问面板自己的数据源，列不出就先登记', () => {
-  // 面板的数据源是宿主 pluginManager.listBundles()，不是共享树目录；不能在客户端猜。
-  assert.ok(SOURCE.includes('remote?.pluginManager'), '必须问宿主的 pluginManager，不能猜')
-  assert.ok(SOURCE.includes('listBundles()'), '可见性必须来自 listBundles（面板同源数据）')
+await test('面板可见性契约：登记状态只从 Host 的只读判据读，读不到不猜、不跳', () => {
+  // 2026-12-11 实测：客户端上下文里 `ctx.remote` 未 inject → 取值直接抛
+  // `cannot get property "remote" without inject`，旧实现吞成 null 后仍「登记 + 跳转」，
+  // 于是跳到页内 available 判据落空的空白详情页。判据必须来自 Host 路由。
+  assert.ok(SOURCE.includes("getJson(`/bundle-state?target="), '登记状态必须走 Host 的 GET /bundle-state')
+  assert.ok(!SOURCE.includes('remote?.pluginManager'), '不得再读未 inject 的 ctx.remote（会抛 without inject）')
+  assert.ok(!/hostCtx\?\.remote/.test(SOURCE), '不得从 hostCtx 直接取 remote')
   assert.ok(SOURCE.includes('ensurePanelVisible'), '跳转前必须有 ensurePanelVisible')
   assert.ok(SOURCE.includes("postJson('/panel'"), '登记必须走 /panel 路由')
-  assert.ok(/async function openOfficialConfig/.test(SOURCE), '跳转必须异步（先登记再跳）')
+  assert.ok(/async function openOfficialConfig/.test(SOURCE), '跳转必须异步（先确认/登记再跳）')
   assert.ok(SOURCE.includes("get?.('pluginNavigation')"), '必须懒取宿主 pluginNavigation 服务')
   assert.ok(SOURCE.includes('nav.openBundle('), '跳转必须走 pluginNavigation.openBundle')
+  // 四态：只有 listed 才跳；registered / failed / unknown 都不跳（交给调用方给明确提示）。
+  const fnStart = SOURCE.indexOf('async function openOfficialConfig')
+  const fnEnd = SOURCE.indexOf('/** 行悬浮提示', fnStart)
+  assert.ok(fnStart > 0 && fnEnd > fnStart, '定位不到 openOfficialConfig')
+  const body = SOURCE.slice(fnStart, fnEnd)
+  assert.match(body, /visibility\.state === 'listed'/, '只在 Host 判定 listed 时才调 openBundle')
+  assert.match(body, /outcome: 'opened'/, '成功跳转要回传 opened')
+  assert.match(body, /outcome: visibility\.state/, '其余三态原样回传，供调用方提示')
 })
 
-await test('行点击契约：独立 bundle 跳转；组件与 client-only 只提示、不跳转', () => {
-  // 独立 bundle：先 ensurePanelVisible（在 openOfficialConfig 内）再跳官方配置页。
+await test('行点击契约：独立 bundle 只在能渲染详情页时跳转；其余给明确提示、不跳', () => {
+  // 独立 bundle：openOfficialConfig 内部先读 Host 判据，只有 opened 才不提示。
   assert.ok(SOURCE.includes('openOfficialConfig(item.name)'), '行点击必须先尝试跳官方配置页')
   assert.ok(/rowMain,\s*cursor:\s*'pointer'/.test(SOURCE), 'rowMain 必须 pointer + 可点')
   // 组件（entry id 归属别的插件）绝不能走官方跳转：它不该作为独立 bundle 出现。
@@ -593,10 +604,18 @@ await test('行点击契约：独立 bundle 跳转；组件与 client-only 只�
   assert.ok(!/setDetailName/.test(SOURCE), '详情页状态已删除，不得残留')
   assert.ok(SOURCE.includes('componentRowHint'), '组件点击要有专门提示')
   assert.ok(SOURCE.includes('clientRowHint'), 'client-only 点击要有专门提示')
-  assert.ok(SOURCE.includes('jumpFailed'), '跳转失败要有提示文案')
-  // 失败提示必须真的接到 openOfficialConfig 的返回值上。
-  assert.ok(/openOfficialConfig\(item\.name\)\.then\(\(opened\) =>/.test(SOURCE), '必须处理跳转结果')
-  assert.ok(/if \(!opened\) setNotice/.test(SOURCE), '跳转失败必须给 notice')
+  assert.ok(SOURCE.includes('jumpDegraded'), '跳转失败要有提示文案')
+  // 结果必须真的接到 openOfficialConfig 的返回值上，并且区分四种结局。
+  assert.ok(/openOfficialConfig\(item\.name\)\.then\(\(result\) =>/.test(SOURCE), '必须处理跳转结果')
+  const clickStart = SOURCE.indexOf('const onRowClick = (item) =>')
+  const clickEnd = SOURCE.indexOf('/** 行悬浮提示', clickStart)
+  const block = SOURCE.slice(clickStart, clickEnd)
+  assert.match(block, /outcome === 'opened'/, 'opened 时静默（已跳转）')
+  assert.match(block, /outcome === 'registered'/, '刚登记成功要单独提示，不能跳进旧快照的空白详情页')
+  assert.match(block, /jumpRegistered/, '刚登记必须给「重开插件页/重启后查看」的明确提示')
+  assert.match(block, /item\.installed === true && item\.navigable === false/, '已登记却不可导航时先拦截，不再重复写依赖')
+  assert.match(block, /setNotice\(\{ tone: 'warn'/, '未跳转必须给 notice')
+  assert.ok(!/if \(!opened\) setNotice/.test(block), '旧布尔返回值契约已废弃')
 })
 
 await test('mcp-dkl 跳转行键盘可达：tabIndex + onKeyDown，空格 preventDefault，与 onClick 同一激活函数', () => {

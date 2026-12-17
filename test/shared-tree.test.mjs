@@ -1660,6 +1660,27 @@ await test('panel 报告：分得清"树里有"和"面板看得见"', async () =
   tree.cleanup()
 })
 
+await test('panel 报告：只在 dsh.profile.bundles 里启用、没有 dependencies 入口 = 面板看不见（2026-12-11）', async () => {
+  // 实测（writing profile）：已启用但未登记的树内插件被旧判据（bundles ∪ dependencies）
+  // 误报成「官方面板可见」，用户据此点进详情页却渲染不出内容。
+  // 宿主页 available 还要求 installed（dependencies 里有入口），判据必须与它同源。
+  const { tree, profileDir } = fakeProfileTree({
+    name: 'prof-enabled-only', private: true,
+    dsh: { profile: { bundles: ['fake-bundle'] } },
+  })
+  const { route } = ctxWithRoutes(tree, managerForProfile(profileDir))
+  const before = await callRoute(route.handler, 'GET', '/dsh-shared-tree/panel?profile=prof-panel')
+  assert.equal(before.status, 200)
+  assert.equal(before.json.value.visibleBasis, 'installed', '判据来源必须写明是 installed')
+  assert.deepEqual(before.json.value.visible, [], '仅启用、未登记 → 不能报成可见')
+  assert.deepEqual(before.json.value.hidden, ['fake-bundle'])
+  // 登记后才可见（已开启插件登记的既有行为不变）。
+  const posted = await callRoute(route.handler, 'POST', '/dsh-shared-tree/panel', { target: 'fake-bundle', exposed: true })
+  assert.equal(posted.json.ok, true)
+  assert.deepEqual(posted.json.value.report.visible, ['fake-bundle'])
+  tree.cleanup()
+})
+
 await test('panel 登记：写 link: 依赖让面板可见，但绝不写 dsh.profile.bundles', async () => {
   const { tree, profileDir } = fakeProfileTree()
   const { route } = ctxWithRoutes(tree, managerForProfile(profileDir))

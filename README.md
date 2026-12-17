@@ -52,9 +52,40 @@ openPkg = available.find(p => p.name === view.name)   // 找不到 → 静默退
 
 | 行类型 | 点击行为 |
 |---|---|
-| 独立 bundle（有 `dsh.bundle`、entry id 不归属别的包） | 先 `ensurePanelVisible()` 登记 `link:` 依赖（**这一步就是修 `installed=false`**），再跳官方配置页。失败或 Host 判定 `navigable===false` 时给**带原因与下一步动作**的降级文案（「未安装 / 无 bundle 页」+「重启该 profile 后再试」），不再静默 |
+| 独立 bundle（有 `dsh.bundle`、entry id 不归属别的包） | **只在宿主确认「它现在就在面板里」时跳**。未登记 → 先登记 `link:` 依赖，然后给明确提示「已登记，请重开插件页/重启该 profile 后再打开详情」，**不跳**（见下节）；已登记 → 直接跳官方详情页。失败/读不到状态一律带原因与下一步动作的降级文案，不再静默 |
 | 组件（entry id 已由树内另一个 bundle 提供） | **不跳转**，提示「请在归属插件的设置页里切换」。判据优先用 Host 的 `item.component`（entry id 所有权，**与启用状态无关**），再退回 `standaloneConflict`（启用敏感）——只用后者时归属包未启用会走错分支 |
 | 仅 client 包（只有 `dsh.client`） | **不跳转**，明确提示「仅浏览器侧，没有独立功能页」 |
+
+### 未登记时为什么不能直接跳（2026-12-11 修复：详情页空白）
+
+**现象**：在别的 profile（如 `writing`）里，树内插件处于「已启用但未登记」状态时，点行会跳到
+官方 Plugin 详情页，但页面内容为空。
+
+**根因（两层）**：
+
+1. 客户端的「登记状态读取」是坏的：旧实现读 `ctx.remote?.pluginManager`，而 `remote` 没有写进
+   客户端 `inject`，cordis 对未注入服务取值会直接抛
+   `cannot get property "remote" without inject`（App renderer 日志可复现：
+   `[dsh-shared-tree] 读取官方面板清单失败 Error: cannot get property "remote" without inject`）。
+   异常被吞成 `null` 后，代码把「读不到」当成「需要登记」，登记完仍返回「成功」并继续跳转。
+2. 宿主详情页只渲染页内 `available` 里的包，而
+   `available = … && (installed || official || error !== undefined)`；树内包既非官方也无 error，
+   **没有 `dependencies` 入口（未登记）就渲染不出详情**。刚写进 `dependencies` 也不会立刻生效：
+   插件页的清单在启动/挂载时读取，跳过去仍是旧快照。
+   实测（2026-12-11 只读统计）：`writing` 有 8 个树内插件「启用但未登记」（旧判据误报为面板可见），
+   `desktop` 有 3 个；这些正是「点进去空白」的全部候选。
+
+**修法**：
+
+- 登记状态改读 Host 自己的只读路由 `GET /dsh-shared-tree/bundle-state`（复用 `profileBundleState()`，
+  与页内 `available` 的 `installed` 段、`HIDDEN_BUNDLES`、`listedByDefault` **同源**），
+  不再依赖未注入的 `remote`；读不到（`unknown`）就**不猜也不跳**。
+- `openOfficialConfig()` 只在 `listed`（本来就在面板里）时调 `pluginNavigation.openBundle`；
+  `registered`（本次刚登记）/`failed`/`unknown` 都不跳，由行点击给原因与下一步动作。
+- `panelReport`（`shared_tree action=panel`）的「官方面板可见」判据同步改成 `installed`，
+  不再把 `dsh.profile.bundles` 里「仅启用」的包误报为可见。
+- **已开启插件登记（`listed`）时的行为完全不变**：仍然点行即跳官方详情页。
+
 
 ### 统一入口：`shared_tree action=expose`（2026-12-07 新增）
 
@@ -186,13 +217,18 @@ headless 等无 profile 场景跳过登记并在返回值 `note` 里说明，不
 **只来自 profile 清单**（`dsh.profile.bundles` ∪ `dependencies` ∪ 安装目录 ∪ 官方目录），
 从不 readdir `profiles/node_modules`。所以共享树里放着的包、一旦没有进当前 profile 的清单
 （从未启用过 / 被停用摘掉了名字），面板就再也列不出它——它"消失"了。
+**注意候选集合 ≠ 渲染**：页内还会按 `available = … && (installed || official || error !== undefined)`
+过滤，树内包只可能靠 `installed`（`dependencies` 里有入口）入列；只在
+`dsh.profile.bundles` 里启用、没有 `dependencies` 入口的包**仍然渲染不出来**（2026-12-11 实测）。
 
 **默认行为（2026-11-27 起）**：共享树里处于**启用**状态的插件，默认自动登记进官方 Plugins
 面板，用户无需手动执行任何登记动作。触发点：
 - **启动补扫（存量）**：插件 apply 时异步扫一遍——当前 profile 已启用、但 `dependencies` 里
   还没有 `link:` 入口的独立 bundle，自动补登记；
 - **启用/停用后（增量，对称）**：`/set` 与 `shared_tree enable/disable` 成功后自动登记；
-- **点行跳转（兜底）**：客户端点独立 bundle 行时 `ensurePanelVisible()` 仍会先确认/登记。
+- **点行跳转（兜底）**：客户端点独立 bundle 行时先读 `GET /bundle-state`（与页内
+  `available` 同源）。已登记（`listed`）才跳详情页；未登记先登记并提示重开插件页/重启，
+  **不跳**——旧快照里没有它，跳过去就是空白详情页。读不到状态（`unknown`）不猜也不跳。
 
 登记机制与约束（沿用，不重做）：把包登记为当前 profile 的 `dependencies[name] = "link:<树内绝对路径>"`。
 - 只写 dependencies，**绝不写 `dsh.profile.bundles`**——包不会被加载，停用/隔离语义不变；
@@ -313,8 +349,9 @@ shared_tree action=panel target=dsh-douyin,dsh-config-manager
 npm test
 ```
 
-- `test/shared-tree.test.mjs` —— Host 侧 101 项（工具 9 个 action + HTTP 通道 + `application` 语义 +
+- `test/shared-tree.test.mjs` —— Host 侧 106 项（工具 9 个 action + HTTP 通道 + `application` 语义 +
   `safetyNote` + 只读保证 + 面板可见性登记/撤销/组件拒登记/生命周期联动 +
+  **面板可见性判据与宿主 available 同源（`visibleBasis: 'installed'`；只在 bundles 里启用不算可见，2026-12-11）** +
   **默认登记：启用后自动登记、幂等、不覆盖用户依赖、启动补扫存量、跳过组件、撤销尊重** +
   **pnpm 输出解析 + 依赖检查（`\|\|` 并联、宿主自带 peer 不误判）** +
   **版本更新缓存：定时扫描落盘、只读回放、损坏降级、并发 409、可升级判据（严格大于、降级不算）** +
@@ -327,13 +364,14 @@ npm test
   （`scanProfileLinks` 过滤纯库/同名冲突/`shadowsTree` 只比实体、
   `setProfileBundle` 幂等与保序、`crossProfilePreflight` 的 bundle 类型校验/可停用性/
   可解析性告警/扫描等价性、跨 profile 登记与 `persistent` 台账语义）。
-- `test/client.test.mjs` —— 客户端契约 35 项（模块 id、槽位注册、locale 双语言对齐、inject 行为回归、
+- `test/client.test.mjs` —— 客户端契约 36 项（模块 id、槽位注册、locale 双语言对齐、inject 行为回归、
   竞态保护、类别过滤与工具同源、未知状态、可访问性、无硬编码配色、
   **精简契约：自建详情页与无关按钮不得复活（升级能力除外）、写请求白名单 /panel+/set+/install+/check-profiles**、
   **升级能力契约：可升级判据、确认弹窗、进度轮询、并发检查+进度、成功后自动收起（失败不收起）**、
   **mcp-dkl 跳转行键盘可达（Enter/空格、空格 preventDefault、激活逻辑单点复用）、
   `profileLinks` 只读分区聚合契约**、
-  **跳转降级三键中英对齐、client-only 分支不得调 openBundle、安装/启用双徽标与 `bundleState` 就地更新**）。
+  **跳转降级三键中英对齐、client-only 分支不得调 openBundle、安装/启用双徽标与 `bundleState` 就地更新**、
+  **登记状态只从 `GET /bundle-state` 读（不得读未 inject 的 `ctx.remote`）、只有 `listed` 才跳、刚登记/读不到/被拒都只给提示**）。
 - `test/lifecycle.test.mjs` —— 生命周期 13 项。
 - `test/origin-guard.test.mjs` —— 同源 Origin 兜底 9 项（旧宿主无 `connection` 时的 CSRF 防护、无副作用）。
 - `test/admission.test.mjs` —— 宿主准入 14 项（`requestRejection` 优先 / `admit` 兜底 / 401 与 403 不混 /

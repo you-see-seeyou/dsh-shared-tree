@@ -123,6 +123,7 @@ shared_tree action=disable target=dsh-taskboard
 | `GET /dsh-shared-tree/updates` | **定时扫描缓存**（`scannedAt` / `durationMs` / `entries` / `upgradable` / `scanning` / `nextScanAt` / `intervalMs`）；界面刷新只读它 |
 | `POST /dsh-shared-tree/updates` | 立即扫描一次全部插件版本（并发 3；同一时刻只允许一个，重复 409） |
 | `GET /dsh-shared-tree/impact` | 升级影响面（哪些 profile 引用该包） |
+| `GET /dsh-shared-tree/bundle-state` | **只读**：某 profile 下每个包的 `installed` / `enabled` / `resolvable` / `listed` / `navigable` / `kind` / `hidden` / `component`。客户端跳详情页前的「登记状态」判据就来自这里（与页内 `available` 同源） |
 | `GET /dsh-shared-tree/install/progress` | 升级任务进度（四阶段） |
 | `POST /dsh-shared-tree/panel` | `{ target, exposed, profile? }` → 登记/撤销 `link:` 依赖，让包重新出现在官方 Plugins 面板（不加载） |
 | `POST /dsh-shared-tree/install` | `{ packages, replace }` → 覆盖式升级（任务化，同一时刻只允许一个） |
@@ -145,7 +146,7 @@ shared_tree action=disable target=dsh-taskboard
 
 | 行类型 | 点击行为 |
 |---|---|
-| 独立 bundle | `ensurePanelVisible()`（必要时 `POST /panel` 登记）→ `pluginNavigation.openBundle(name)` 跳官方配置页；失败给 notice |
+| 独立 bundle | 先读 `GET /bundle-state`：`listed` 才 `pluginNavigation.openBundle(name)` 跳官方详情页；未登记先 `POST /panel` 登记并**提示重开插件页/重启后再看，不跳**（2026-12-11：旧快照里没有它，跳过去就是空白详情页）；失败/读不到状态给带原因的 notice |
 | 组件（entry id 归属树内另一个 bundle） | 不跳转，提示去归属插件的设置页切换 |
 | 仅 client 包 | 不跳转，提示没有 bundle 配置页、去官方 Plugins 页管理 |
 
@@ -188,7 +189,8 @@ shared_tree action=disable target=dsh-taskboard
 版本不可解析时也不提供按钮。实测修复后列表从 5 个降到正确的 4 个。
 
 升级不影响默认登记与跳转链路：`link:` 依赖指向树内目录，升级换的是目录内容，登记无需重做；
-行点击仍 `ensurePanelVisible()` → `openBundle()`，组件/client-only 仍只给 notice。
+行点击仍 `ensurePanelVisible()` → `openBundle()`（2026-12-11 起只在 `listed` 时跳，见「点行行为」），
+组件/client-only 仍只给 notice。
 
 #### 2026-11-27 修复的两个阻断缺陷（"界面上看不到升级按钮"的真因）
 
@@ -213,7 +215,7 @@ shared_tree action=disable target=dsh-taskboard
 |---|---|---|
 | 启动补扫（存量） | `apply` 内异步调 `autoPanelSync` | 当前 profile 已启用、`dependencies` 里还没有 link: 入口的独立 bundle |
 | 启用/停用成功后（增量） | `/set` 与工具 enable/disable 调 `autoPinOne` | 刚操作的那个包（启用/停用对称） |
-| 点行跳转（兜底） | 客户端 `ensurePanelVisible` → `POST /panel` | 被点击的包 |
+| 点行跳转（兜底） | 客户端读 `GET /bundle-state`；未登记才 `POST /panel`，登记后**不跳**（提示重开插件页/重启） | 被点击的包 |
 
 约束（全部复用 `setPanelVisibility`）：只写 `dependencies`、绝不写 `dsh.profile.bundles`；
 幂等；不覆盖/不删除用户已有依赖；组件与 client-only 跳过；只改当前 profile；
@@ -234,6 +236,12 @@ shared_tree action=disable target=dsh-taskboard
   （这条是实测抓到的：首次装入后 renderer 日志出现
   `[dsh-shared-tree] 文案注册失败 … cannot get property "locale" without inject` 与
   `[dsh-shared-tree] 右栏 tab 注册失败 … cannot get property "sidebarRightTabs" without inject`。）
+- **`remote` 同理，别去读**（2026-12-11 定案）：旧客户端用 `hostCtx?.remote?.pluginManager` 读面板清单，
+  `remote` 没进 `inject` → renderer 每点一次行就打两行
+  `[dsh-shared-tree] 读取官方面板清单失败 Error: cannot get property "remote" without inject`，
+  异常被吞成 `null` 后仍按「登记成功」继续跳转，结果跳进渲染不出的空白详情页。
+  现在登记状态改走 Host 的只读路由 `GET /bundle-state`：不需要 `inject`，还是 Host 自己的判据，
+  读不到就返回 `unknown`（不猜、不跳）。
 - `sidebarRightTabs` 用 `ctx.inject(['sidebarRightTabs'], (sideCtx) => …)` 可选接入，
   **不放进 `inject`**：放进去会让整个客户端插件在缺少该服务的 profile 里都不激活，
   连带丢掉侧边栏图标与主列面板。缺了就只少右栏 tab。
